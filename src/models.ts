@@ -25,6 +25,7 @@ import type { Api, Model, ThinkingLevel, ThinkingLevelMap } from "@earendil-work
 
 import { bridgeDir } from "./config.js";
 import { agySpawnDetached, killAgyTree } from "./agy-spawn.js";
+import { activeProfile } from "./agy-profile.js";
 
 const DISCOVERY_TIMEOUT_MS = 8_000;
 
@@ -199,17 +200,35 @@ export async function spawnAgyModelsRaw(binary: string): Promise<string> {
 
 export const MODELS_CACHE_TTL_MS = 5 * 60_000;
 
-function modelsCachePath(): string {
-	return path.join(bridgeDir(), "models-cache.json");
+/** Model catalogs are ACCOUNT-specific (different Antigravity plans expose
+ *  different families: one account may list gemini-4-neon/carbon plus Claude,
+ *  another only hydrogen). With nlauncher container profiles the same host
+ *  runs several accounts, so the cache is keyed by profile - a shared file
+ *  would keep serving the previous account's list after /agy change. */
+export function modelsCachePath(profile: string | undefined = activeProfile()): string {
+	return path.join(bridgeDir(), profile ? `models-cache-${profile}.json` : "models-cache.json");
+}
+
+/** Identity of the catalog source: profile + binary. A cache written by a
+ *  different profile/binary is ignored even inside the TTL (defense in depth
+ *  for pre-profile cache files and manual AGY_BIN swaps). */
+function modelsCacheKey(binary: string, profile: string | undefined = activeProfile()): string {
+	return `${profile ?? ""}|${binary}`;
 }
 
 interface ModelsCache {
 	raw: string;
 	savedAt: number;
+	key?: string;
 }
 
-/** Read and validate the models cache. Returns null when missing or corrupt. */
-function readModelsCache(cachePath: string = modelsCachePath()): ModelsCache | null {
+/** Read and validate the models cache. Returns null when missing, corrupt, or
+ *  written for another profile/binary (key mismatch), so a stale cross-account
+ *  catalog can never reach the /model picker. */
+function readModelsCache(
+	cachePath: string = modelsCachePath(),
+	key?: string,
+): ModelsCache | null {
 	try {
 		const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8")) as unknown;
 		if (
@@ -219,7 +238,9 @@ function readModelsCache(cachePath: string = modelsCachePath()): ModelsCache | n
 			typeof (parsed as ModelsCache).raw === "string" &&
 			typeof (parsed as ModelsCache).savedAt === "number"
 		) {
-			return parsed as ModelsCache;
+			const cache = parsed as ModelsCache;
+			if (key !== undefined && cache.key !== key) return null;
+			return cache;
 		}
 	} catch {
 		/* missing or corrupt: treat as no cache */
@@ -229,11 +250,16 @@ function readModelsCache(cachePath: string = modelsCachePath()): ModelsCache | n
 
 /** Atomically persist the raw catalog text (temp + rename, mode 0o600).
  *  Best-effort: a write failure just means the next load re-spawns. */
-function writeModelsCache(raw: string, cachePath: string = modelsCachePath()): void {
+function writeModelsCache(
+	raw: string,
+	cachePath: string = modelsCachePath(),
+	key?: string,
+): void {
 	fs.mkdirSync(path.dirname(cachePath), { recursive: true });
 	const tmp = `${cachePath}.${process.pid}.tmp`;
+	const entry: ModelsCache = { raw, savedAt: Date.now(), ...(key !== undefined ? { key } : {}) };
 	try {
-		fs.writeFileSync(tmp, JSON.stringify({ raw, savedAt: Date.now() }, null, 2) + "\n", {
+		fs.writeFileSync(tmp, JSON.stringify(entry, null, 2) + "\n", {
 			mode: 0o600,
 		});
 		fs.renameSync(tmp, cachePath);
@@ -251,10 +277,11 @@ function writeModelsCache(raw: string, cachePath: string = modelsCachePath()): v
 export function refreshModelsInBackground(
 	binary: string,
 	cachePath: string = modelsCachePath(),
+	key: string = modelsCacheKey(binary),
 ): void {
 	void spawnAgyModelsRaw(binary)
 		.then((raw) => {
-			if (raw) writeModelsCache(raw, cachePath);
+			if (raw) writeModelsCache(raw, cachePath, key);
 		})
 		.catch(() => {
 			/* best effort: leave the stale cache in place */
@@ -274,16 +301,18 @@ export function refreshModelsInBackground(
 export async function loadModelCatalogRaw(
 	binary: string,
 	cachePath: string = modelsCachePath(),
+	key: string = modelsCacheKey(binary),
 ): Promise<string> {
-	const cache = readModelsCache(cachePath);
+	const cache = readModelsCache(cachePath, key);
 	if (cache) {
 		if (Date.now() - cache.savedAt < MODELS_CACHE_TTL_MS) return cache.raw;
-		refreshModelsInBackground(binary, cachePath);
+		refreshModelsInBackground(binary, cachePath, key);
 		return cache.raw;
 	}
-	// No cache: populate it. Blocks once; later loads hit the cache above.
+	// No cache (or one written for another profile/binary): populate it.
+	// Blocks once; later loads hit the cache above.
 	const raw = await spawnAgyModelsRaw(binary);
-	if (raw) writeModelsCache(raw, cachePath);
+	if (raw) writeModelsCache(raw, cachePath, key);
 	return raw;
 }
 
