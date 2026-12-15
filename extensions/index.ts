@@ -167,8 +167,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	const raw = await loadModelCatalogRaw(binary);
 	const discovered = entriesFromRaw(raw);
 	const toolModels = toolModelsFromRaw(raw);
-	const usingFallback = discovered.length === 0;
-	const entries: AgyModelEntry[] = usingFallback ? FALLBACK_MODELS : discovered;
+	let usingFallback = discovered.length === 0;
+	const entries: AgyModelEntry[] = usingFallback ? [...FALLBACK_MODELS] : discovered;
 	// Engine latched at load: /agy engine takes effect on the next pi start
 	// (documented). Everything below resolves from THIS value - per-call
 	// config reads would let a mid-session flip leave ToolRoundTrips,
@@ -365,7 +365,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	};
 	let leanSkippedWarned = false;
 	const acpDriver = new AcpDriver({
-		bin: binary,
+		// Resolved per turn so /agy change applies immediately: the next turn
+		// spawns the newly selected profile's nlauncher entry.
+		bin: () => resolveAgyBinary(),
 		binArgs: ["acp"],
 		isolateHome: true,
 		// Lean agent mode (restart-applies, but resolved per spawn so a flip
@@ -847,33 +849,58 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				?? lastConversationId,
 		});
 
-	pi.registerProvider("antigravity", {
-		name: "Antigravity (agy)",
-		baseUrl: "agy-bridge://antigravity",
-		apiKey: "not-used",
-		api: "agy-bridge",
-		models: models.map((m) => ({
-			id: m.id,
-			name: m.name,
-			api: m.api,
-			label: m.label,
-			reasoning: m.reasoning,
-			thinkingLevelMap: m.thinkingLevelMap,
-			input: m.input,
-			cost: m.cost,
-			contextWindow: m.contextWindow,
-			maxTokens: m.maxTokens,
-		})),
-		// pi-ai's provider registry is process-global and every session's factory
-		// call registers again: register the realm's stable dispatcher so each
-		// call routes to its own session's streamSimple.
-		streamSimple: realm.streamSimple,
-	});
+	const registerAntigravityProvider = (modelList: ReturnType<typeof toPiModel>[]): void => {
+		pi.registerProvider("antigravity", {
+			name: "Antigravity (agy)",
+			baseUrl: "agy-bridge://antigravity",
+			apiKey: "not-used",
+			api: "agy-bridge",
+			models: modelList.map((m) => ({
+				id: m.id,
+				name: m.name,
+				api: m.api,
+				label: m.label,
+				reasoning: m.reasoning,
+				thinkingLevelMap: m.thinkingLevelMap,
+				input: m.input,
+				cost: m.cost,
+				contextWindow: m.contextWindow,
+				maxTokens: m.maxTokens,
+			})),
+			// pi-ai's provider registry is process-global and every session's factory
+			// call registers again: register the realm's stable dispatcher so each
+			// call routes to its own session's streamSimple.
+			streamSimple: realm.streamSimple,
+		});
+	};
+	registerAntigravityProvider(models);
+
+	// /agy change: re-discover the model catalog for the newly selected profile
+	// and re-register the provider, so the /model picker and the next turn both
+	// follow the new account without /reload. The cache is per-profile, so a
+	// missing cache blocks once on `agy models` (a few seconds) and returns the
+	// new account's list; the live backend is recycled by the caller.
+	const refreshProfileCatalog = async (): Promise<{ ok: boolean; count: number; fallback: boolean; error?: string }> => {
+		try {
+			const bin = resolveAgyBinary();
+			const nextRaw = await loadModelCatalogRaw(bin);
+			const nextDiscovered = entriesFromRaw(nextRaw);
+			const nextEntries = nextDiscovered.length > 0 ? nextDiscovered : [...FALLBACK_MODELS];
+			entries.splice(0, entries.length, ...nextEntries);
+			usingFallback = nextDiscovered.length === 0;
+			registerAntigravityProvider(entries.map((e) => toPiModel(e, modelInput)));
+			fileLog.log("profile-catalog-refresh", { binary: bin, profile: activeProfile() ?? null, models: entries.length, fallback: usingFallback }, "info");
+			return { ok: true, count: entries.length, fallback: usingFallback };
+		} catch (err) {
+			return { ok: false, count: entries.length, fallback: usingFallback, error: err instanceof Error ? err.message : String(err) };
+		}
+	};
 
 	registerAgyCommand(pi, {
 		entries,
 		store,
-		usingFallback,
+		usingFallback: () => usingFallback,
+		refreshProfileCatalog,
 		driver,
 		acpDriver,
 		engine,
@@ -1470,7 +1497,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 interface AgyCommandCtx {
 	entries: AgyModelEntry[];
 	store: SessionStore;
-	usingFallback: boolean;
+	usingFallback: () => boolean;
+	/** Re-discover the catalog for the active profile and re-register the
+	 *  provider live (/agy change). Returns the new model count. */
+	refreshProfileCatalog: () => Promise<{ ok: boolean; count: number; fallback: boolean; error?: string }>;
 	driver: TurnDriver;
 	acpDriver: AcpDriver;
 	/** Engine latched at extension load (see the provider wiring note). */
@@ -1566,7 +1596,7 @@ function settingsRows(ctx: AgyCommandCtx): string[] {
 
 function statusText(ctx: AgyCommandCtx): string {
 	const config = loadConfig();
-	const source = ctx.usingFallback ? "fallback (agy models failed)" : "discovered";
+	const source = ctx.usingFallback() ? "fallback (agy models failed)" : "discovered";
 	return [
 		"Antigravity bridge",
 		`  engine:        ${config.engine}${config.engine === "stream-json" ? " (agy CLI fallback)" : " (agy acp)"}`,
@@ -1657,12 +1687,65 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 					"usage: /agy change <profile>|off\n" +
 					"A profile is an nlauncher container under ~/kontainer-config/agy-<profile>\n" +
 					"(launcher ~/bin/agy-<profile>, its own Google sign-in, conversations and quota).\n" +
-					"Takes effect on the next pi start (or /reload); sessions are kept per profile.\n\n" +
+					"Applies immediately: the live agy backend is recycled, the model catalog is\n" +
+					"re-discovered and the provider is re-registered, so /model follows the new\n" +
+					"account. Sessions are stored per profile.\n\n" +
 					`profiles:\n${listText}`;
+				// Switch profile and make it effective in THIS session: save the
+				// choice, tear down the long-lived backend (ACP connection /
+				// stream-json process still holds the old account), re-discover the
+				// catalog for the new account and re-register the provider so the
+				// /model picker updates without /reload.
+				const applyProfileNow = async (name: string | undefined): Promise<void> => {
+					const previous = activeProfile();
+					saveConfig({ profile: name });
+					// Env AGY_PROFILE outranks the file; say so instead of pretending.
+					if (process.env.AGY_PROFILE !== undefined && sanitizeProfileName(process.env.AGY_PROFILE) !== name) {
+						ui?.notify(
+							`profile saved to config.json, but AGY_PROFILE=${process.env.AGY_PROFILE} is set and wins over the file. Unset it to use agy-${name ?? "host"} in this session.`,
+							"warning",
+						);
+					}
+					const label = name ? `agy-${name} (${profileContainerDir(name)})` : "host ~/.gemini";
+					if (previous !== name) {
+						// Recycle both engines: only the active one has a live process,
+						// the idle one costs nothing.
+						try {
+							await ctx.acpDriver.close("recycle", `profile change -> ${name ?? "host"}`);
+						} catch { /* best effort: a dead connection is already gone */ }
+						try {
+							await ctx.driver.close("recycle", `profile change -> ${name ?? "host"}`);
+						} catch { /* best effort */ }
+					}
+					const res = await ctx.refreshProfileCatalog();
+					if (!res.ok) {
+						ui?.notify(`profile set: ${label}, but refreshing the model catalog failed: ${res.error}\nThe next turn uses the new profile; run /reload to retry the catalog.`, "warning");
+						return;
+					}
+					// A model that only the previous account offered would fail on the
+					// next turn: move the session to the bridge default (or first entry).
+					let switchedNote = "";
+					const activeModel = (cmdCtx as { model?: { provider?: string; id?: string } }).model;
+					if (activeModel?.provider === "antigravity" && activeModel.id && !ctx.entries.some((e) => e.id === activeModel.id)) {
+						const target = ctx.entries.find((e) => e.id === loadConfig().defaultModel) ?? ctx.entries[0];
+						if (target) {
+							try {
+								const setModel = (pi as unknown as { setModel?: (m: unknown) => Promise<unknown> }).setModel;
+								if (setModel) await setModel.call(pi, toPiModel(target, ["text", "image"]));
+								switchedNote = `\nantigravity/${activeModel.id} is not offered by this profile; switched to antigravity/${target.id}.`;
+							} catch {
+								switchedNote = `\nantigravity/${activeModel.id} is not offered by this profile; pick another with /model.`;
+							}
+						}
+					}
+					ui?.notify(
+						`profile set: ${label} — applied now: ${res.count} model(s)${res.fallback ? " (fallback catalog: agy models failed for this profile)" : ""}, backend recycled.${switchedNote}`,
+						res.fallback ? "warning" : "info",
+					);
+				};
 				if (val) {
 					if (val === "off" || val === "none" || val === "default") {
-						saveConfig({ profile: undefined });
-						ui?.notify("profile cleared: bridge uses host ~/.gemini and AGY_BIN (or agy on PATH). Takes effect on the next pi start (or /reload).", "info");
+						await applyProfileNow(undefined);
 						return;
 					}
 					const name = sanitizeProfileName(val);
@@ -1674,8 +1757,7 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 						ui?.notify(`unknown profile "${name}" (no ~/kontainer-config/agy-${name}/.gemini)\n\n${usage}`, "warning");
 						return;
 					}
-					saveConfig({ profile: name });
-					ui?.notify(`profile set: agy-${name}. Takes effect on the next pi start (or /reload). Sessions are stored per profile.`, "info");
+					await applyProfileNow(name);
 					return;
 				}
 				if (mode === "tui" && ui && profiles.length > 0) {
@@ -1685,8 +1767,7 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 						ui.notify(`profile unchanged: agy-${current}`, "info");
 						return;
 					}
-					saveConfig({ profile: picked });
-					ui.notify(`profile set: agy-${picked}. Takes effect on the next pi start (or /reload). Sessions are stored per profile.`, "info");
+					await applyProfileNow(picked);
 					return;
 				}
 				ui?.notify(`current profile: ${current ? `agy-${current}` : "(none · host ~/.gemini)"}\n\n${usage}`, "info");
@@ -1772,7 +1853,7 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 					`  driver:        ${snap.state}${snap.pid ? ` pid=${snap.pid}` : ""}${snap.conversationId ? ` session=${snap.conversationId.slice(0, 8)}` : ""}`,
 					`  driver stats:  spawns=${snap.stats.spawns} turns=${snap.stats.turns} reused=${snap.stats.reused} recycles=${snap.stats.recycles}${snap.stats.lastRecycleReason ? ` (last: ${snap.stats.lastRecycleReason})` : ""}`,
 					`  sessions:      ${ctx.store.size} bound`,
-					`  models:        ${ctx.entries.length} ${ctx.usingFallback ? "FALLBACK (agy models failed)" : "discovered"}`,
+					`  models:        ${ctx.entries.length} ${ctx.usingFallback() ? "FALLBACK (agy models failed)" : "discovered"}`,
 					`  agy cli:       ${describeAgyVersionCheck(cliCheck)} (min ${cliFloor})`,
 					`  account:       ${formatAgyAccountLine(account)}`,
 					`  config:        ${configPath()}`,

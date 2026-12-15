@@ -9,8 +9,15 @@ the bridge can target a profile instead of the host `~/.gemini`:
 
 - `/agy change` — pick a discovered container profile (TUI picker) or
   `/agy change <profile>` / `/agy change off` (headless). Saved to
-  `config.json` as `profile`; applies on the next pi start or `/reload`.
+  `config.json` as `profile` and **applied immediately**: the live agy backend
+  is recycled, the account's model catalog is re-discovered and the provider is
+  re-registered, so `/model` follows the new account without `/reload`. If the
+  selected model is not offered by the new profile, the session switches to the
+  bridge default (or the first available model).
 - `AGY_PROFILE=<profile>` env overrides the config file.
+- Model catalog caches are per profile (`models-cache-<profile>.json`, keyed
+  `<profile>|<binary>`), so accounts with different plan catalogs never see each
+  other's models.
 - Gemini-home paths (staging `--gemini-dir`, brain/tasks, auth metadata,
   settings.json, agents dir, mcp_config.json) resolve to the profile's
   `~/kontainer-config/agy-<profile>/.gemini`; the spawned binary is
