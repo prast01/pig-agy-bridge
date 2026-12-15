@@ -79,6 +79,7 @@ import { isValidAgyAgentName, listAgyAgents } from "../src/agents.js";
 import { formatSubagentRoster, SubagentRoster } from "../src/subagent-roster.js";
 import { spawn } from "node:child_process";
 import { fetchAgyQuota, formatAgyQuotaReport } from "../src/usage.js";
+import { fetchProfileQuota, fetchProfilesQuota, formatProfilesQuota } from "../src/profile-usage.js";
 import { fetchAgyAccount, formatAgyAccountLine } from "../src/account.js";
 import { artifactOpenCommand, listAgyArtifacts } from "../src/artifacts.js";
 import { showArtifactsBrowser } from "../src/artifacts-ui.js";
@@ -1605,7 +1606,7 @@ function statusText(ctx: AgyCommandCtx): string {
 		`  sessions:      ${ctx.store.size} bound`,
 		`  config:        ${configPath()}`,
 		"",
-		"Subcommands: /agy change [profile|off], /agy auth, /agy auth-manual, /agy engine stream-json|acp, /agy mode plan|accept-edits, /agy readonly on|off, /agy permissions on|off, /agy ask on|off, /agy model <alias>, /agy thinking low|medium|high|xhigh, /agy agent <name|off>, /agy subagents, /agy quota, /agy artifacts [open <n|name>], /agy tasks [tail <id>], /agy bridge all|mcp|codemode|none, /agy tools [hide|show <name>|reset], /agy web on|off, /agy digest on|off, /agy system-prompt on|off, /agy timeout <1-1440|off>, /agy patch-cleanup, /agy clear, /agy doctor",
+		"Subcommands: /agy change [profile|off], /agy quota [all|<profile>], /agy auth, /agy auth-manual, /agy engine stream-json|acp, /agy mode plan|accept-edits, /agy readonly on|off, /agy permissions on|off, /agy ask on|off, /agy model <alias>, /agy thinking low|medium|high|xhigh, /agy agent <name|off>, /agy subagents, /agy quota, /agy artifacts [open <n|name>], /agy tasks [tail <id>], /agy bridge all|mcp|codemode|none, /agy tools [hide|show <name>|reset], /agy web on|off, /agy digest on|off, /agy system-prompt on|off, /agy timeout <1-1440|off>, /agy patch-cleanup, /agy clear, /agy doctor",
 	].join("\n");
 }
 
@@ -1613,7 +1614,7 @@ function statusText(ctx: AgyCommandCtx): string {
 function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 	pi.registerCommand("agy", {
 		description:
-			"Antigravity provider: doctor (health + settings), settings picker, clear sessions. Usage: /agy [doctor|change [profile|off]|auth|auth-manual|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|xhigh|agent <name|off>|subagents|quota|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|codemode|none|tools [hide|show <name>|reset]|web on|off|digest on|off|system-prompt on|off|timeout <1-1440|off>|patch-cleanup|clear]",
+			"Antigravity provider: doctor (health + settings), settings picker, clear sessions. Usage: /agy [doctor|change [profile|off]|quota [all|<profile>]|auth|auth-manual|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|xhigh|agent <name|off>|subagents|quota|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|codemode|none|tools [hide|show <name>|reset]|web on|off|digest on|off|system-prompt on|off|timeout <1-1440|off>|patch-cleanup|clear]",
 		handler: async (args, cmdCtx: ExtensionCommandContext) => {
 			const ui = cmdCtx.ui;
 			if (ui) ctx.setActiveUi(ui);
@@ -2090,6 +2091,49 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 				return;
 			}
 			if (sub === "quota") {
+				const quotaUsage =
+					"usage: /agy quota [all|<profile>]\n" +
+					"  (no arg)   live quota for the ACTIVE account\n" +
+					"  all        every container profile under ~/kontainer-config/agy-*\n" +
+					"  <profile>  one container profile\n" +
+					"Quota is per Google account. A fresh herdr-agent-usage statusLine snapshot\n" +
+					"is used when available (instant, includes email + plan); otherwise the\n" +
+					"bridge runs the profile's `agy --print /usage` (a few seconds, zero tokens).";
+				const profiles = listAgyProfiles();
+				const wanted = (val ?? "").trim();
+				if (wanted === "all" || wanted === "profiles") {
+					if (profiles.length === 0) {
+						ui?.notify(`no container profiles found under ~/kontainer-config/agy-*\n\n${quotaUsage}`, "warning");
+						return;
+					}
+					ui?.setStatus("agy-quota", `checking quota for ${profiles.length} profile(s)…`);
+					try {
+						const results = await fetchProfilesQuota(profiles);
+						ui?.notify(formatProfilesQuota(results, activeProfile()), "info");
+					} finally {
+						ui?.setStatus("agy-quota", undefined);
+					}
+					return;
+				}
+				if (wanted !== "") {
+					const name = sanitizeProfileName(wanted);
+					if (!name) {
+						ui?.notify(`invalid profile name: ${wanted}\n\n${quotaUsage}`, "warning");
+						return;
+					}
+					if (!profiles.includes(name)) {
+						ui?.notify(`unknown profile "${name}" (no ~/kontainer-config/agy-${name}/.gemini)\n\n${quotaUsage}`, "warning");
+						return;
+					}
+					ui?.setStatus("agy-quota", `checking agy-${name} quota…`);
+					try {
+						const result = await fetchProfileQuota(name);
+						ui?.notify(formatProfilesQuota([result], activeProfile()), result.source === "none" ? "warning" : "info");
+					} finally {
+						ui?.setStatus("agy-quota", undefined);
+					}
+					return;
+				}
 				// Quota lives in the CLI's Google identity. A pure-ACP install
 				// without the CLI is a supported shape; say what is missing instead
 				// of rendering a fetch failure.

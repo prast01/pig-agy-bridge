@@ -22,6 +22,14 @@ the bridge can target a profile instead of the host `~/.gemini`:
   settings.json, agents dir, mcp_config.json) resolve to the profile's
   `~/kontainer-config/agy-<profile>/.gemini`; the spawned binary is
   `~/bin/agy-<profile>` (the nlauncher wrapper, which sets the container HOME).
+- `/agy quota` is per account: no arg shows the active account live
+  (`agy --print /usage`), `/agy quota all` shows every container profile, and
+  `/agy quota <profile>` one of them. It reads each profile's
+  herdr-agent-usage statusLine snapshot
+  (`<profile-home>/.gemini/antigravity-cli/herdr-usagebar/sessions/*.json`, fresh
+  for 4h, includes email + plan tier) and falls back to a live `/usage` call
+  through that profile's launcher when no snapshot is fresh. Zero tokens either
+  way.
 - Session bindings in `sessions.json` are scoped per profile
   (`...@profile:<name>`), so switching profiles starts a fresh agy conversation
   for the new profile and switching back resumes the old one.
