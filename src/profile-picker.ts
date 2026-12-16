@@ -9,7 +9,7 @@ export const PROFILE_PICKER_INTRO = [
 	"Pick the containerized agy profile the bridge runs against.",
 	"",
 	"Each profile is an nlauncher sandbox under ~/kontainer-config with its own Google sign-in, conversations and quota.",
-	"The choice is saved to config.json (profile key) and applies on the next /reload or pi start.",
+	"Applies immediately to this session only (survives /reload). New sessions keep the default in config.json.",
 ].join("\n");
 
 export function profilePickerItems(profiles: string[], current: string | undefined): ChoiceOption[] {

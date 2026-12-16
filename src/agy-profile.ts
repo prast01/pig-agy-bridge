@@ -61,10 +61,13 @@ export function profileLauncherBin(profile: string, home: string = os.homedir())
 	return path.join(profileLauncherBinDir(home), `agy-${profile}`);
 }
 
-/** Active profile: AGY_PROFILE env wins over the config file. */
+/** Active profile: AGY_PROFILE env wins over the config file (including an
+ *  explicit empty string set by `/agy change off`, which overrides the file
+ *  back to host ~/.gemini for this session only). */
 export function activeProfile(): string | undefined {
-	const env = sanitizeProfileName(process.env.AGY_PROFILE);
-	if (env) return env;
+	if (process.env.AGY_PROFILE !== undefined) {
+		return sanitizeProfileName(process.env.AGY_PROFILE);
+	}
 	return sanitizeProfileName(loadConfig().profile);
 }
 

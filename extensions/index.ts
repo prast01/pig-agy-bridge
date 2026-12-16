@@ -1685,29 +1685,51 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 						? "(no container profiles found under ~/kontainer-config/agy-*)"
 						: profiles.map((p) => `${p === current ? ">" : " "} ${p}`).join("\n");
 				const usage =
-					"usage: /agy change <profile>|off\n" +
+					"usage: /agy change [--default] <profile>|off\n" +
 					"A profile is an nlauncher container under ~/kontainer-config/agy-<profile>\n" +
 					"(launcher ~/bin/agy-<profile>, its own Google sign-in, conversations and quota).\n" +
-					"Applies immediately: the live agy backend is recycled, the model catalog is\n" +
-					"re-discovered and the provider is re-registered, so /model follows the new\n" +
-					"account. Sessions are stored per profile.\n\n" +
+					"Applies immediately to THIS session only (via process.env.AGY_PROFILE, survives\n" +
+					"/reload) without changing other sessions or the default in config.json.\n" +
+					"Pass --default to also update the default profile in config.json for new sessions.\n\n" +
 					`profiles:\n${listText}`;
-				// Switch profile and make it effective in THIS session: save the
-				// choice, tear down the long-lived backend (ACP connection /
-				// stream-json process still holds the old account), re-discover the
-				// catalog for the new account and re-register the provider so the
-				// /model picker updates without /reload.
-				const applyProfileNow = async (name: string | undefined): Promise<void> => {
+				// Record pane -> profile hint for external sidebar tools (e.g. agy-quota-sidebar)
+				// and kick off a background refresh so the Herdr sidebar updates immediately.
+				const syncPaneProfileHint = (name: string | undefined): void => {
+					const paneId = process.env.HERDR_PANE_ID;
+					if (!paneId) return;
+					try {
+						const hintFile = path.join(path.dirname(configPath()), "pane-profiles.json");
+						let map: Record<string, { profile: string; updatedAtMs: number }> = {};
+						try {
+							const parsed = JSON.parse(fs.readFileSync(hintFile, "utf8"));
+							if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) map = parsed;
+						} catch { /* fresh file */ }
+						map[paneId] = { profile: name ?? "", updatedAtMs: Date.now() };
+						const tmp = `${hintFile}.${process.pid}.tmp`;
+						fs.mkdirSync(path.dirname(hintFile), { recursive: true });
+						fs.writeFileSync(tmp, JSON.stringify(map, null, 2) + "\n", { mode: 0o600 });
+						fs.renameSync(tmp, hintFile);
+					} catch { /* best effort */ }
+					try {
+						const sidebarBin = path.join(os.homedir(), ".local", "bin", "agy-quota-sidebar");
+						if (fs.existsSync(sidebarBin)) {
+							spawn(sidebarBin, [], { detached: true, stdio: "ignore", shell: false, windowsHide: true }).unref();
+						}
+					} catch { /* best effort */ }
+				};
+				// Switch profile and make it effective in THIS session only: set
+				// process.env.AGY_PROFILE (survives /reload, isolated per process),
+				// tear down the long-lived backend (ACP connection / stream-json
+				// process still holds the old account), re-discover the catalog for
+				// the new account and re-register the provider so /model updates
+				// without /reload.
+				const applyProfileNow = async (name: string | undefined, persistDefault: boolean): Promise<void> => {
 					const previous = activeProfile();
-					saveConfig({ profile: name });
-					// Env AGY_PROFILE outranks the file; say so instead of pretending.
-					if (process.env.AGY_PROFILE !== undefined && sanitizeProfileName(process.env.AGY_PROFILE) !== name) {
-						ui?.notify(
-							`profile saved to config.json, but AGY_PROFILE=${process.env.AGY_PROFILE} is set and wins over the file. Unset it to use agy-${name ?? "host"} in this session.`,
-							"warning",
-						);
-					}
+					process.env.AGY_PROFILE = name ?? "";
+					if (persistDefault) saveConfig({ profile: name });
+					syncPaneProfileHint(name);
 					const label = name ? `agy-${name} (${profileContainerDir(name)})` : "host ~/.gemini";
+					const scopeNote = persistDefault ? "saved as default" : "this session only";
 					if (previous !== name) {
 						// Recycle both engines: only the active one has a live process,
 						// the idle one costs nothing.
@@ -1720,7 +1742,7 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 					}
 					const res = await ctx.refreshProfileCatalog();
 					if (!res.ok) {
-						ui?.notify(`profile set: ${label}, but refreshing the model catalog failed: ${res.error}\nThe next turn uses the new profile; run /reload to retry the catalog.`, "warning");
+						ui?.notify(`profile set: ${label} (${scopeNote}), but refreshing the model catalog failed: ${res.error}\nThe next turn uses the new profile; run /reload to retry the catalog.`, "warning");
 						return;
 					}
 					// A model that only the previous account offered would fail on the
@@ -1740,35 +1762,38 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 						}
 					}
 					ui?.notify(
-						`profile set: ${label} — applied now: ${res.count} model(s)${res.fallback ? " (fallback catalog: agy models failed for this profile)" : ""}, backend recycled.${switchedNote}`,
+						`profile set: ${label} (${scopeNote}) — applied now: ${res.count} model(s)${res.fallback ? " (fallback catalog: agy models failed for this profile)" : ""}, backend recycled.${switchedNote}`,
 						res.fallback ? "warning" : "info",
 					);
 				};
-				if (val) {
-					if (val === "off" || val === "none" || val === "default") {
-						await applyProfileNow(undefined);
+				const changeArgs = (args ?? "").trim().split(/\s+/).slice(1);
+				const persistDefault = changeArgs[0] === "--default" || changeArgs[0] === "-d";
+				const targetVal = (persistDefault ? changeArgs[1] : changeArgs[0])?.toLowerCase();
+				if (targetVal) {
+					if (targetVal === "off" || targetVal === "none" || targetVal === "default") {
+						await applyProfileNow(undefined, persistDefault);
 						return;
 					}
-					const name = sanitizeProfileName(val);
+					const name = sanitizeProfileName(targetVal);
 					if (!name) {
-						ui?.notify(`invalid profile name: ${val}\n\n${usage}`, "warning");
+						ui?.notify(`invalid profile name: ${targetVal}\n\n${usage}`, "warning");
 						return;
 					}
 					if (!profiles.includes(name)) {
 						ui?.notify(`unknown profile "${name}" (no ~/kontainer-config/agy-${name}/.gemini)\n\n${usage}`, "warning");
 						return;
 					}
-					await applyProfileNow(name);
+					await applyProfileNow(name, persistDefault);
 					return;
 				}
 				if (mode === "tui" && ui && profiles.length > 0) {
 					const picked = await showProfilePicker(ui, profiles, current);
 					if (picked === undefined) return;
-					if (picked === current) {
+					if (picked === current && !persistDefault) {
 						ui.notify(`profile unchanged: agy-${current}`, "info");
 						return;
 					}
-					await applyProfileNow(picked);
+					await applyProfileNow(picked, persistDefault);
 					return;
 				}
 				ui?.notify(`current profile: ${current ? `agy-${current}` : "(none · host ~/.gemini)"}\n\n${usage}`, "info");
