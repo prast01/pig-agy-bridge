@@ -819,6 +819,18 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		} catch (err) {
 			fileLog.log("handoff-toast-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
 		}
+		// Refresh Herdr sidebar quota row shortly after model/provider switch so
+		// switching to/from antigravity updates the pane immediately.
+		if (process.env.HERDR_PANE_ID) {
+			const sidebarBin = path.join(os.homedir(), ".local", "bin", "agy-quota-sidebar");
+			if (fs.existsSync(sidebarBin)) {
+				setTimeout(() => {
+					try {
+						spawn(sidebarBin, [], { detached: true, stdio: "ignore", shell: false, windowsHide: true }).unref();
+					} catch { /* best effort */ }
+				}, 400).unref();
+			}
+		}
 	});
 	const streamSimple = createStreamSimple({
 		entries,
